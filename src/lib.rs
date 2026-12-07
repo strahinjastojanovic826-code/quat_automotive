@@ -6,6 +6,12 @@ pub mod ecu;
 pub mod error;
 pub mod quad;
 pub mod signal;
+pub mod hal_driver;
+pub mod std_protocols;
+pub mod can_fd;
+pub mod safety_fsm;
+pub mod signal_map;
+pub mod transport_diag;
 
 pub use bus::{CanBus, CanFilter, EcuRegistry, QuadSequenceTracker};
 pub use can::{CanFrame, CanId, FrameFlags};
@@ -26,6 +32,20 @@ mod tests {
     use std::time::Instant;
     use std::vec;
     use std::vec::Vec;
+    use crate::std_protocols::UdsQuadSid;
+    use crate::std_protocols::encode_uds_quad_request;
+    use crate::std_protocols::build_isotp_first_frame;
+    use crate::can_fd::CanFdFrame;
+    use crate::std_protocols::DbcQuadSignal;
+    use crate::hal_driver::LoopbackCanHal;
+    use crate::hal_driver::CanHalDevice;
+    use crate::safety_fsm::SafeEcuFsm;
+    use crate::safety_fsm::SafetyConfig;
+    use crate::signal_map::QuadSignalSpec;
+    use crate::transport_diag::QuadTransportTx;
+    use crate::transport_diag::encode_diag_request;
+    use crate::transport_diag::DiagService;
+    use crate::transport_diag::decode_diag_request;
 
     struct BenchmarkReport {
         name: &'static str,
@@ -452,4 +472,157 @@ mod tests {
             assert!(label.starts_with("done-"));
         });
     }
+
+    #[test]
+    fn test_signal_map_quad_scaling_and_frame() {
+        let id = CanId::standard(0x310).unwrap();
+        let spec = QuadSignalSpec::new(2, 4, 25.0, 0.0, 0.0, 75.0).unwrap();
+        let quads = [Quad::Q00, Quad::Q01, Quad::Q10, Quad::Q11];
+        let iters: u128 = 10_000;
+
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut frame = CanFrame::empty(id);
+            spec.encode_quads(&mut frame, &quads).unwrap();
+
+            let mut decoded = [Quad::Q00; 4];
+            spec.decode_quads(&frame, &mut decoded).unwrap();
+            assert_eq!(decoded, quads);
+
+            let phys = spec.quad_to_physical(decoded[2]).unwrap();
+            assert_eq!(phys, 50.0);
+            let requantized = spec.physical_to_quad(phys).unwrap();
+            assert_eq!(requantized, Quad::Q10);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "[bench] signal_map_quad_scaling_and_frame: {iters} iters in {:?} ({} ns/iter)",
+            elapsed,
+            elapsed.as_nanos() / iters
+        );
+    }
+
+    #[test]
+    fn test_transport_and_diag_quaternary() {
+        let tx_id = CanId::standard(0x400).unwrap();
+        let diag_id = CanId::standard(0x7E0).unwrap();
+        let mut arr = QuadArray::<4>::new(Quad::Q00);
+        arr.set(0, Quad::Q00).unwrap();
+        arr.set(1, Quad::Q01).unwrap();
+        arr.set(2, Quad::Q10).unwrap();
+        arr.set(3, Quad::Q11).unwrap();
+        let iters: u128 = 10_000;
+
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut tx = QuadTransportTx::new(tx_id);
+            let f0 = tx.build_frame(&arr, 0, 8).unwrap();
+            assert_eq!(f0.payload()[0], 0b00);
+            let f1 = tx.build_frame(&arr, 8, 8).unwrap();
+            assert_eq!(f1.payload()[0], 0b01);
+
+            let req = encode_diag_request(diag_id, DiagService::ReadQuadStatus, Quad::Q11).unwrap();
+            let (svc, slot_q) = decode_diag_request(&req).unwrap();
+            assert_eq!(svc, DiagService::ReadQuadStatus);
+            assert_eq!(slot_q, Quad::Q11);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "[bench] transport_and_diag_quaternary: {iters} iters in {:?} ({} ns/iter)",
+            elapsed,
+            elapsed.as_nanos() / iters
+        );
+    }
+
+    #[test]
+    fn test_safety_fsm_watchdog_and_unsafe_fast_path() {
+        let cfg = SafetyConfig {
+            max_missed_ticks: 3,
+            enter_fault_on_q11: true,
+        };
+        let iters: u128 = 10_000;
+
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut fsm = SafeEcuFsm::new(cfg);
+
+            assert_eq!(fsm.transition(EcuState::Standby).unwrap(), EcuState::Standby);
+            assert_eq!(fsm.transition(EcuState::Active).unwrap(), EcuState::Active);
+            assert!(fsm.transition(EcuState::Off).is_err());
+
+            assert_eq!(fsm.watchdog_tick(false).unwrap(), EcuState::Active);
+            assert_eq!(fsm.watchdog_tick(false).unwrap(), EcuState::Active);
+            assert_eq!(fsm.watchdog_tick(false).unwrap(), EcuState::Fault);
+
+            assert_eq!(fsm.transition(EcuState::Standby).unwrap(), EcuState::Standby);
+            assert_eq!(fsm.watchdog_tick(true).unwrap(), EcuState::Standby);
+
+            let raw_ptr = (&mut fsm.slot_telemetry as *mut QuadArray<4>).cast::<u8>();
+            // SAFETY:
+            // 1. `fsm.slot_telemetry` is a `QuadArray<4>` with a 1-byte `[u8; 1]` buffer,
+            //    so `raw_ptr` points to valid allocated memory for the lifetime of `fsm`.
+            // 2. Exclusive mutable access to `fsm` is held here with no aliasing references or
+            //    concurrent readers/writers during the write and read.
+            // 3. Writing `0b11` to the lower 2 bits produces a valid `u8` value.
+            unsafe {
+                core::ptr::write(raw_ptr, 0b11);
+                let read_back = core::ptr::read(raw_ptr);
+                assert_eq!(read_back & 0b11, 0b11);
+            }
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "[bench] safety_fsm_watchdog_and_unsafe_fast_path: {iters} iters in {:?} ({} ns/iter)",
+            elapsed,
+            elapsed.as_nanos() / iters
+        );
+    }
+
+    #[test]
+    fn test_hal_can_fd_and_std_protocols() {
+        let id = CanId::standard(0x555).unwrap();
+        let dbc = DbcQuadSignal::new(0x555, 0, 4, 10.0, 5.0).unwrap();
+        let mut qarr = QuadArray::<16>::new(Quad::Q01);
+        qarr.set(0, Quad::Q10).unwrap();
+        qarr.set(63, Quad::Q11).unwrap();
+        let iters: u128 = 10_000;
+
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut hal = LoopbackCanHal::<16>::new(true);
+            let mut frame = CanFrame::empty(id);
+            dbc.encode_value(&mut frame, 1, Quad::Q10).unwrap();
+            assert_eq!(dbc.decode_value(&frame, 1).unwrap(), 25.0);
+
+            hal.transmit_frame(&frame).unwrap();
+            let rx = hal.receive_frame().unwrap();
+            assert_eq!(rx, frame);
+
+            let mut fd = CanFdFrame::new(id, &[], true).unwrap();
+            fd.pack_quads(&qarr).unwrap();
+            assert_eq!(fd.payload_len().unwrap(), 16);
+            assert_eq!(fd.get_quad_at(0).unwrap(), Quad::Q10);
+            assert_eq!(fd.get_quad_at(63).unwrap(), Quad::Q11);
+
+            let ff = build_isotp_first_frame(id, &qarr).unwrap();
+            assert!(ff.dlc >= 2);
+
+            let uds = encode_uds_quad_request(
+                id,
+                UdsQuadSid::ReadDataByIdentifier,
+                0xF1,
+                0x90,
+                Quad::Q01,
+            )
+            .unwrap();
+            assert_eq!(uds.payload(), &[0x22, 0xF1, 0x90, 0x01]);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "[bench] hal_can_fd_and_std_protocols: {iters} iters in {:?} ({} ns/iter)",
+            elapsed,
+            elapsed.as_nanos() / iters
+        );
+    }
+
 }

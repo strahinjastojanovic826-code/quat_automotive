@@ -44,6 +44,26 @@ impl QuadSignal {
         Ok(())
     }
 
+    /// Quantizes a `u8` value (`0..=255`) into a 4-level quaternary symbol (`00`, `01`, `10`, `11`).
+pub const fn quantize_u8_to_quad(value: u8) -> Quad {
+    match value >> 6 {
+        0 => Quad::Q00,
+        1 => Quad::Q01,
+        2 => Quad::Q10,
+        _ => Quad::Q11,
+    }
+}
+
+/// Dequantizes a `Quad` symbol back into a representative `u8` value.
+pub const fn dequantize_quad_to_u8(q: Quad) -> u8 {
+    match q {
+        Quad::Q00 => 0,
+        Quad::Q01 => 85,
+        Quad::Q10 => 170,
+        Quad::Q11 => 255,
+    }
+}
+
     pub fn encode_from_slice(
         &self,
         frame: &mut CanFrame,
